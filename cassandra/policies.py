@@ -28,7 +28,7 @@ from cassandra import WriteType as WT
 
 # This is done this way because WriteType was originally
 # defined here and in order not to break the API.
-# It may removed in the next mayor.
+# It may be removed in the next major.
 WriteType = WT
 
 from cassandra import ConsistencyLevel, OperationTimedOut
@@ -81,13 +81,32 @@ class HostDistance(object):
 
 
 class HostStateListener(object):
+    """Receive ordered host lifecycle notifications.
+
+    Notifications run without topology or host callback locks. Metadata may
+    already reflect a newer topology while a callback is running. An active
+    callback can finish after its Host is retired; stale queued UP, DOWN and
+    ADD work is discarded, and removal is delivered before replacement ADD.
+
+    A listener may call :meth:`~cassandra.cluster.Cluster.refresh_nodes` to
+    publish metadata synchronously. Notifications caused by that refresh are
+    queued until the current notification finishes, rather than delivered
+    recursively. Return promptly: waiting for another notification from the
+    same cluster prevents its FIFO dispatcher from making progress.
+    """
 
     def on_up(self, host):
         """ Called when a node is marked up. """
         raise NotImplementedError()
 
     def on_down(self, host):
-        """ Called when a node is marked down. """
+        """
+        Called when a node is marked down.
+
+        Return promptly; later lifecycle notifications wait for this callback.
+        Metadata removal itself does not wait. This also applies to custom
+        load-balancing policies.
+        """
         raise NotImplementedError()
 
     def on_add(self, host):
@@ -143,10 +162,17 @@ class LoadBalancingPolicy(HostStateListener):
 
     def make_query_plan(self, working_keyspace=None, query=None):
         """
-        Given a :class:`~.query.Statement` instance, return a iterable
+        Given a :class:`~.query.Statement` instance, return an iterable
         of :class:`.Host` instances which should be queried in that
         order.  A generator may work well for custom implementations
         of this method.
+
+        Before selecting a connection, the driver resolves each Host by its
+        ``host_id`` in the receiving cluster's current metadata. Policies may
+        yield cached Host references; their old endpoints are not used.
+        Unknown IDs are skipped. Application query selection also skips
+        current hosts marked down or removed. Remaining candidates retain
+        the plan's normal failover order.
 
         Note that the `query` argument may be :const:`None` when preparing
         statements.
@@ -222,8 +248,23 @@ class DCAwareRoundRobinPolicy(LoadBalancingPolicy):
     datacenters as a last resort.
     """
 
-    local_dc = None
+    _local_dc = None
+    _local_dc_explicit = False
     used_hosts_per_remote_dc = 0
+
+    @property
+    def local_dc(self):
+        """
+        The datacenter treated as local, whether it was configured through the
+        constructor or inferred from the first host to come up.
+
+        Read-only. It is the constructor's to set, and on_up()'s to fill in when
+        the constructor was given nothing: an assignment afterwards would be
+        indistinguishable from that inference, and telling the two apart is the
+        difference between a datacenter an application chose and one the driver
+        guessed.
+        """
+        return self._local_dc
 
     def __init__(self, local_dc='', used_hosts_per_remote_dc=0):
         """
@@ -241,7 +282,11 @@ class DCAwareRoundRobinPolicy(LoadBalancingPolicy):
         rest will be considered :attr:`~.HostDistance.IGNORED`.
         By default, all remote hosts are ignored.
         """
-        self.local_dc = local_dc
+        self._local_dc = local_dc
+        # Whether the datacenter was chosen here or is left to on_up() to infer.
+        # An empty local_dc is the default rather than a choice, which is also
+        # what makes on_up() infer one.
+        self._local_dc_explicit = bool(local_dc)
         self.used_hosts_per_remote_dc = used_hosts_per_remote_dc
         self._dc_live_hosts = {}
         self._position = 0
@@ -295,7 +340,7 @@ class DCAwareRoundRobinPolicy(LoadBalancingPolicy):
         # not worrying about threads because this will happen during
         # control connection startup/refresh
         if not self.local_dc and host.datacenter:
-            self.local_dc = host.datacenter
+            self._local_dc = host.datacenter
             log.info("Using datacenter '%s' for DCAwareRoundRobinPolicy (via host '%s'); "
                         "if incorrect, please specify a local_dc to the constructor, "
                         "or limit contact points to local cluster nodes" %
@@ -464,6 +509,13 @@ class TokenAwarePolicy(LoadBalancingPolicy):
 
     If no :attr:`~.Statement.routing_key` is set on the query, the child
     policy's query plan will be used as is.
+
+    For a table in a strongly-consistent ScyllaDB keyspace, one replica of each
+    tablet is the Raft leader that coordinates its writes and its linearizable
+    reads. By default that replica is yielded first -- as long as the child policy
+    would contact it at all -- so the request reaches it directly instead of being
+    forwarded there by another coordinator. The private
+    ``_prefer_tablet_leader`` option turns that off.
     """
 
     _child_policy = None
@@ -473,9 +525,41 @@ class TokenAwarePolicy(LoadBalancingPolicy):
     Yield local replicas in a random order.
     """
 
-    def __init__(self, child_policy, shuffle_replicas=True):
+    _prefer_tablet_leader = True
+    """
+    Yield the Raft leader of a tablet first, for tables in a strongly-consistent
+    keyspace (one created with ``consistency = 'global'``). Has no effect on
+    eventually-consistent tables, which have no leader, or on clusters without
+    the ``TABLETS_ROUTING_V2`` protocol extension, which does not report one.
+
+    The leader outranks distance among the hosts the child policy is willing to
+    use: it is yielded ahead of nearer replicas, a ``REMOTE`` leader before a
+    ``LOCAL_RACK`` one included. Every write and every linearizable read on such a
+    table has to be coordinated by the leader, so contacting a nearer replica only
+    adds a forwarding hop -- and because the table is globally consistent, keeping
+    the request inside one datacenter buys no consistency either.
+
+    It does not override the child policy's own filter, though: a leader the child
+    policy reports as ``IGNORED`` is never contacted. With the default
+    ``DCAwareRoundRobinPolicy(used_hosts_per_remote_dc=0)`` a leader in a remote
+    datacenter is ignored, so the request goes to a local replica and the server
+    forwards it to the leader, exactly as it would without V2.
+
+    Requests at consistency level ``ONE`` or ``LOCAL_ONE`` are exempt regardless
+    of this setting: any single replica satisfies them, so preferring the leader
+    would only concentrate load on it.
+
+    Set this to ``False`` to keep plain token-aware ordering for
+    strongly-consistent tables as well.
+
+    Private and unstable: strong consistency is still experimental, so the name
+    and the default may change before it is part of the public API.
+    """
+
+    def __init__(self, child_policy, shuffle_replicas=True, _prefer_tablet_leader=True):
         self._child_policy = child_policy
         self.shuffle_replicas = shuffle_replicas
+        self._prefer_tablet_leader = _prefer_tablet_leader
 
     def populate(self, cluster, hosts):
         self._cluster_metadata = cluster.metadata
@@ -502,19 +586,73 @@ class TokenAwarePolicy(LoadBalancingPolicy):
                 yield host
             return
 
+        # Deferred: cassandra.metadata reaches this module through
+        # cassandra.protocol, so importing it at module scope closes an import
+        # cycle. Same reason cassandra.connection imports from metadata inside
+        # its functions.
+        from cassandra.metadata import _ConsistencyMode
+
+        # LWT/serial replicas keep their natural order so every call picks the same Paxos coordinator.
+        keep_order = query.is_lwt() or ConsistencyLevel.is_serial(query.consistency_level)
         replicas = []
-        tablet = self._cluster_metadata._tablets.get_tablet_for_key(
-            keyspace, query.table, self._cluster_metadata.token_map.token_class.from_key(query.routing_key))
+        leader_host = None
+        ordered_plan = None
+        token = self._cluster_metadata.token_map.token_class.from_key(query.routing_key)
+        tablet = self._cluster_metadata._tablets.get_tablet_for_key(keyspace, query.table, token)
 
         if tablet is not None:
-            replicas_mapped = set(map(lambda r: r[0], tablet.replicas))
-            child_plan = child.make_query_plan(keyspace, query)
+            if keep_order:
+                # Filter by the child plan without taking its rotating replica order.
+                ordered_plan = list(child.make_query_plan(keyspace, query))
+                eligible_hosts = set(ordered_plan)
+                replicas = [host for host in (self._cluster_metadata.get_host_by_host_id(host_id)
+                                              for host_id, _ in tablet.replicas) if host in eligible_hosts]
+            else:
+                replicas_mapped = set(map(lambda r: r[0], tablet.replicas))
+                child_plan = child.make_query_plan(keyspace, query)
 
-            replicas = [host for host in child_plan if host.host_id in replicas_mapped]
+                replicas = [host for host in child_plan if host.host_id in replicas_mapped]
+
+            # The leader concept only exists for strongly-consistent keyspaces,
+            # which today means exactly the keyspaces whose consistency mode is
+            # GLOBAL: it is the only mode ScyllaDB implements so far, so LOCAL
+            # (reserved, unimplemented) and EVENTUAL both have no leader. This
+            # comparison has to widen once 'local' consistency exists.
+            # TABLETS_ROUTING_V2 assigns a tablet_version to *every* tablet table
+            # (eventually- and strongly-consistent alike), so the version alone
+            # must not be used to infer a leader. Conversely, replicas[0] is only
+            # leader-ordered for a tablet that came from a V2 payload, so a
+            # versionless tablet (V1-sourced, or stale across a consistency flip)
+            # must not be treated as a leader hint either. Require both a
+            # strongly-consistent keyspace and a versioned tablet; otherwise keep
+            # normal token-aware/shuffled ordering.
+            ks_meta = self._cluster_metadata.keyspaces.get(keyspace)
+            if (self._prefer_tablet_leader
+                    and ks_meta is not None and ks_meta._consistency_mode == _ConsistencyMode.GLOBAL
+                    and tablet.tablet_version is not None):
+                # Even for a leader-eligible tablet, a request at consistency
+                # level ONE or LOCAL_ONE is satisfied by any single replica, so
+                # preferring the leader would only concentrate load into a
+                # hotspot without buying any consistency; spread those instead.
+                # TODO: This reads the level off the statement, so a request that
+                #       inherits its consistency level from an execution profile
+                #       looks unset here and is routed to the leader anyway. See
+                #       https://github.com/scylladb/python-driver/issues/953
+                effective_cl = query.consistency_level
+                prefer_leader = effective_cl not in (ConsistencyLevel.ONE, ConsistencyLevel.LOCAL_ONE)
+                if prefer_leader:
+                    leader_host_id = tablet.leader
+                    # A tablet with no replicas reports no leader; guard against
+                    # matching a host whose own host_id is still unknown.
+                    if leader_host_id is not None:
+                        for host in replicas:
+                            if host.host_id == leader_host_id:
+                                leader_host = host
+                                break
         else:
             replicas = self._cluster_metadata.get_replicas(keyspace, query.routing_key)
 
-        if self.shuffle_replicas and not query.is_lwt():
+        if self.shuffle_replicas and not keep_order:
             shuffle(replicas)
 
         def yield_in_order(hosts):
@@ -523,10 +661,22 @@ class TokenAwarePolicy(LoadBalancingPolicy):
                     if replica.is_up and child.distance(replica) == distance:
                         yield replica
 
-        # yield replicas: local_rack, local, remote
-        yield from yield_in_order(replicas)
+        # If we have a leader hint, yield it first -- but respect the child
+        # policy's own filter: never front-run a host the child policy would
+        # exclude (e.g. one a custom policy reports as IGNORED).
+        if (leader_host is not None and leader_host.is_up
+                and child.distance(leader_host) != HostDistance.IGNORED):
+            yield leader_host
+
+        # yield replicas: local_rack, local, remote (skipping leader already yielded)
+        for host in yield_in_order(replicas):
+            if host is not leader_host:
+                yield host
+
         # yield rest of the cluster: local_rack, local, remote
-        yield from yield_in_order([host for host in child.make_query_plan(keyspace, query) if host not in replicas])
+        # Note: The leader is always a replica, so we don't need to filter it out here.
+        tail_plan = ordered_plan if ordered_plan is not None else child.make_query_plan(keyspace, query)
+        yield from yield_in_order([host for host in tail_plan if host not in replicas])
 
     def on_up(self, *args, **kwargs):
         return self._child_policy.on_up(*args, **kwargs)
@@ -773,14 +923,14 @@ class ConstantReconnectionPolicy(ReconnectionPolicy):
     in-between each reconnection attempt.
     """
 
-    def __init__(self, delay, max_attempts=64):
+    def __init__(self, delay, max_attempts=None):
         """
         `delay` should be a floating point number of seconds to wait in-between
         each attempt.
 
         `max_attempts` should be a total number of attempts to be made before
         giving up, or :const:`None` to continue reconnection attempts forever.
-        The default is 64.
+        By default, reconnection attempts continue indefinitely.
         """
         if delay < 0:
             raise ValueError("delay must not be negative")
@@ -807,17 +957,14 @@ class ExponentialReconnectionPolicy(ReconnectionPolicy):
     trying to reconnect at exactly the same time.
     """
 
-    # TODO: max_attempts is 64 to preserve legacy default behavior
-    # consider changing to None in major release to prevent the policy
-    # giving up forever
-    def __init__(self, base_delay, max_delay, max_attempts=64):
+    def __init__(self, base_delay, max_delay, max_attempts=None):
         """
         `base_delay` and `max_delay` should be in floating point units of
         seconds.
 
         `max_attempts` should be a total number of attempts to be made before
         giving up, or :const:`None` to continue reconnection attempts forever.
-        The default is 64.
+        By default, reconnection attempts continue indefinitely.
         """
         if base_delay < 0 or max_delay < 0:
             raise ValueError("Delays may not be negative")
@@ -922,12 +1069,14 @@ class RetryPolicy(object):
         the first time this method is called, `retry_num` will be 0.
 
         By default, operations will be retried at most once, and only if
-        a sufficient number of replicas responded (with data digests).
+        a sufficient number of replicas responded (with data digests). The retry
+        keeps the effective outgoing consistency, even if the server reports a
+        different consistency in the timeout response.
         """
         if retry_num != 0:
             return self.RETHROW, None
         elif received_responses >= required_responses and not data_retrieved:
-            return self.RETRY, consistency
+            return self.RETRY, None
         else:
             return self.RETHROW, None
 
@@ -953,14 +1102,16 @@ class RetryPolicy(object):
         `retry_num` counts how many times the operation has been retried, so
         the first time this method is called, `retry_num` will be 0.
 
-        By default, failed write operations will retried at most once, and
-        they will only be retried if the `write_type` was
-        :attr:`~.WriteType.BATCH_LOG`.
+        By default, failed write operations will be retried at most once, and
+        will only be retried if the `write_type` was
+        :attr:`~.WriteType.BATCH_LOG` and `query` is marked
+        :attr:`~.Statement.is_idempotent`. The retry keeps the effective outgoing
+        consistency. Other write timeouts are not retried.
         """
         if retry_num != 0:
             return self.RETHROW, None
-        elif write_type == WriteType.BATCH_LOG:
-            return self.RETRY, consistency
+        elif write_type == WriteType.BATCH_LOG and query is not None and query.is_idempotent:
+            return self.RETRY, None
         else:
             return self.RETHROW, None
 
@@ -1009,9 +1160,30 @@ class RetryPolicy(object):
         `retry_num` counts how many times the operation has been retried, so
         the first time this method is called, `retry_num` will be 0.
 
-        By default, it triggers a retry on the next host in the query plan
-        with the same consistency level.
+        By default, server errors and connection failures (including a failed
+        push that may have queued request bytes) are retried on the next host
+        only when `query` is marked :attr:`~.Statement.is_idempotent`. Their
+        outcome can be unknown. Internal PREPARE requests use `query=None`
+        and remain retryable because preparing does not execute the statement.
+        Client-side :exc:`.OperationTimedOut` deadlines are terminal.
+
+        Bootstrapping responses retain their next-host retry behavior because the
+        node rejects application queries before execution. Overloaded responses
+        require an idempotent statement: the error alone does not establish
+        nonexecution on all server versions, notably for counters and LWTs.
+        Custom policies can explicitly select different retry behavior,
+        including for unmarked statements. Subclasses delegating to this method
+        inherit its idempotency requirement. A retry keeps the effective
+        outgoing consistency level.
         """
+        # Defer this import to avoid the protocol -> policies import cycle.
+        from cassandra.protocol import IsBootstrappingErrorMessage
+
+        if isinstance(error, OperationTimedOut):
+            return self.RETHROW, None
+        if not isinstance(error, IsBootstrappingErrorMessage):
+            if query is not None and not query.is_idempotent:
+                return self.RETHROW, None
         # TODO revisit this for the next major
         # To preserve the same behavior than before, we don't take retry_num into account
         return self.RETRY_NEXT_HOST, None
@@ -1051,10 +1223,12 @@ class DowngradingConsistencyRetryPolicy(RetryPolicy):
     policy unless you have understood the cases where this can happen and
     are ok with that. It is also recommended to subclass this class so
     that queries that required a consistency level downgrade can be
-    recorded (so that repairs can be made later, etc).
+    recorded (so that repairs can be made later, etc.).
 
-    This policy implements the same retries as :class:`.RetryPolicy`,
-    but on top of that, it also retries in the following cases:
+    This policy inherits request-error handling from :class:`.RetryPolicy`,
+    including its idempotency checks. Its timeout handlers retain their legacy
+    behavior: batch-log timeouts can retry unmarked statements, and retries can
+    use the consistency reported by the server. It also handles these cases:
 
     * On a read timeout: if the number of replicas that responded is
       greater than one but lower than is required by the requested
@@ -1145,7 +1319,13 @@ class DowngradingConsistencyRetryPolicy(RetryPolicy):
 
 class ExponentialBackoffRetryPolicy(RetryPolicy):
     """
-    A policy that do retries with exponential backoff
+    A policy that retries with exponential backoff.
+
+    Unlike :class:`.RetryPolicy`, its overridden handlers do not check
+    :attr:`~.Statement.is_idempotent`. Request errors and batch-log timeouts can
+    retry unmarked statements, and timeout retries use the consistency reported
+    by the server. Select this policy only when these retries are appropriate
+    for the application.
     """
 
     def __init__(self, max_num_retries: float, min_interval: float = 0.1, max_interval: float = 10.0,
@@ -1158,7 +1338,7 @@ class ExponentialBackoffRetryPolicy(RetryPolicy):
         self.min_interval = min_interval
         self.max_num_retries = max_num_retries
         self.max_interval = max_interval
-        super(ExponentialBackoffRetryPolicy).__init__(*args, **kwargs)
+        super(ExponentialBackoffRetryPolicy, self).__init__(*args, **kwargs)
 
     def _calculate_backoff(self, attempt: int):
         delay = min(self.max_interval, self.min_interval * 2 ** attempt)
@@ -1201,7 +1381,7 @@ class AddressTranslator(object):
     The driver discovers nodes using server metadata and topology change events. Normally,
     the endpoint defined by the server is the right way to connect to a node. In some environments,
     these addresses may not be reachable, or not preferred (public vs. private IPs in cloud environments,
-    suboptimal routing, etc). This interface allows for translating from server defined endpoints to
+    suboptimal routing, etc.). This interface allows for translating from server defined endpoints to
     preferred addresses for driver connections.
 
     *Note:* :attr:`~Cluster.contact_points` provided while creating the :class:`~.Cluster` instance are not
@@ -1231,7 +1411,7 @@ class EC2MultiRegionTranslator(AddressTranslator):
         Reverse DNS the public broadcast_address, then lookup that hostname to get the AWS-resolved IP, which
         will point to the private IP address within the same datacenter.
         """
-        # get family of this address so we translate to the same
+        # get family of this address, so we translate to the same
         family = socket.getaddrinfo(addr, 0, socket.AF_UNSPEC, socket.SOCK_STREAM)[0][0]
         host = socket.getfqdn(addr)
         for a in socket.getaddrinfo(host, 0, family, socket.SOCK_STREAM):
