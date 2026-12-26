@@ -51,6 +51,11 @@ from cassandra.marshal import (int8_pack, int8_unpack, int16_pack, int16_unpack,
                                vints_pack, vints_unpack, uvint_unpack, uvint_pack)
 from cassandra import util
 
+try:
+    from cassandra.cython_marshal import pack_floats
+except ImportError:
+    pack_floats = None
+
 _little_endian_flag = 1  # we always serialize LE
 import ipaddress
 
@@ -1573,7 +1578,8 @@ class VectorType(_CassandraType):
         serialized_size = cls.subtype.serial_size()
         # Bulk serialization for known numeric types (symmetric with struct.unpack in deserialize)
         if cls._vector_struct is not None and serialized_size is not None:
-            return cls._vector_struct.pack(*v)
+            packed = pack_floats(v) if pack_floats and cls.subtype is FloatType else None
+            return cls._vector_struct.pack(*v) if packed is None else packed
         buf = io.BytesIO()
         for item in v:
             item_bytes = cls.subtype.serialize(item, protocol_version)

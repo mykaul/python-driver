@@ -14,10 +14,12 @@
 import unittest
 
 import datetime
+import struct
 import tempfile
 import time
 import uuid
 from binascii import unhexlify
+from decimal import Decimal
 
 import cassandra
 from cassandra import util
@@ -474,6 +476,18 @@ class VectorTests(unittest.TestCase):
                         org.apache.cassandra.db.marshal.MapType \
                             (org.apache.cassandra.db.marshal.IntegerType,org.apache.cassandra.db.marshal.AsciiType)), 4)"
         self._round_trip_test(data, ctype)
+
+    def test_float_vector_serialization_matches_struct(self):
+        ctype = VectorType.apply_parameters([FloatType, 3], None)
+        pack = struct.Struct('>3f').pack
+        for values in ([0.1, -0.0, 1e-46], [3.4028235e38, float('inf'), float('-inf')], [float('nan'), 1.5, -2.5],
+                       [1, True, 2.5], [1.5, 2, Decimal("0.1")]):
+            for v in (values, tuple(values), dict(enumerate(values)).values()):
+                assert ctype.serialize(v, 4) == pack(*v)
+        with pytest.raises(OverflowError):
+            ctype.serialize([1.0, 2.0, 1e40], 4)
+        with pytest.raises(struct.error):
+            ctype.serialize([1.0, 2.0, 'x'], 4)
 
     def test_round_trip_vector_of_vectors(self):
         # Subytpes of subtypes with a fixed size
